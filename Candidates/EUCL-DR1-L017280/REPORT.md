@@ -1,4 +1,4 @@
-# Candidate #6: EUCL-DR1-L017280
+# Candidate #13: EUCL-DR1-L017280
 
 > **Status:** Undocumented Novel DSPL Candidate (not in `arXiv:2611.20166`, pre-Euclid DSPL catalogs, or ECLIPSE consensus DSPL tags)  
 > **DSPL Score:** `80.4 / 100` &nbsp;|&nbsp; **ECLIPSE Grade:** `A` &nbsp;|&nbsp; **Coordinates (ICRS):** `66.007646, -57.530817`  
