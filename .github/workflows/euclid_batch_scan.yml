@@ -1,0 +1,102 @@
+name: Euclid DR1 DSPL Batch Scan
+
+on:
+  schedule:
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: "Unscanned lenses to process in this run"
+        required: false
+        default: "500"
+      workers:
+        description: "Parallel HTTP Range / scoring workers"
+        required: false
+        default: "4"
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+# Prevent overlapping scheduled / manual runs from colliding on git push or Pages deploy
+concurrency:
+  group: euclid-batch-scan
+  cancel-in-progress: false
+
+jobs:
+  scan-and-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    outputs:
+      has_changes: ${{ steps.check_changes.outputs.changed }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+
+      - name: Restore ECLIPSE ZIP Central Directory cache
+        uses: actions/cache@v4
+        with:
+          path: data/zip_indices
+          key: eclipse-dr1-v5-zip-indices-v1
+
+      - name: Run resumable DSPL scan batch (zero LLM tokens; Stage 4 never invoked)
+        env:
+          BATCH_SIZE: ${{ github.event.inputs.batch_size || '500' }}
+          WORKERS: ${{ github.event.inputs.workers || '4' }}
+        run: |
+          python -m src.run_batch \
+            --batch-size "${BATCH_SIZE}" \
+            --workers "${WORKERS}" \
+            --max-minutes 42
+
+      - name: Check for new scan shards or candidate dossiers
+        id: check_changes
+        run: |
+          git status --porcelain data/results data/spectroscopy_cache.csv reports/dspl_digest.md Candidates
+          if [ -n "$(git status --porcelain data/results data/spectroscopy_cache.csv reports/dspl_digest.md Candidates)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No unscanned lenses remaining — clean no-op exit."
+          fi
+
+      - name: Commit text CSV shards, digest markdown, and Candidates/ dossiers
+        if: steps.check_changes.outputs.changed == 'true'
+        run: |
+          git config user.name "euclid-dspl-bot"
+          git config user.email "euclid-dspl-bot@users.noreply.github.com"
+          git add data/results data/spectroscopy_cache.csv reports/dspl_digest.md Candidates
+          git commit -m "chore(scan): automated Euclid DR1 DSPL batch update"
+          git push
+
+      - name: Upload GitHub Pages artifact (index.html + top-30 PNGs)
+        if: hashFiles('reports/index.html') != ''
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: reports
+
+  deploy-pages:
+    needs: scan-and-build
+    if: always() && needs.scan-and-build.result == 'success'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy live leaderboard to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
