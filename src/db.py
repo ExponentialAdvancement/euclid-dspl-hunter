@@ -25,6 +25,7 @@ from src.config import (
     KNOWN_DSPLS_CSV,
     RESULTS_DIR,
     SQLITE_DB_PATH,
+    STAGE4_VERDICTS_CSV,
 )
 
 SPECTRO_CACHE_CSV = DATA_DIR / "spectroscopy_cache.csv"
@@ -88,6 +89,17 @@ SPECTRO_COLUMNS: list[str] = [
     "has_desi_spec",
     "desi_z",
     "queried_at",
+]
+
+STAGE4_COLUMNS: list[str] = [
+    "unique_identifier",
+    "verdict",
+    "primary_failure_mode",
+    "band_consistency",
+    "confidence",
+    "session_id",
+    "reviewed_at",
+    "reasoning",
 ]
 
 
@@ -155,6 +167,32 @@ def save_spectroscopy_cache(df: pd.DataFrame, path: Path = SPECTRO_CACHE_CSV) ->
     return path
 
 
+def load_stage4_verdicts(path: Path = STAGE4_VERDICTS_CSV) -> pd.DataFrame:
+    if not path.exists() or path.stat().st_size == 0:
+        return pd.DataFrame(columns=STAGE4_COLUMNS)
+    df = pd.read_csv(path, dtype={"unique_identifier": str, "verdict": str, "primary_failure_mode": str})
+    for c in STAGE4_COLUMNS:
+        if c not in df.columns:
+            df[c] = None
+    df = df[STAGE4_COLUMNS]
+    df = df.sort_values(["reviewed_at", "unique_identifier"], kind="mergesort")
+    return df.drop_duplicates(subset=["unique_identifier"], keep="last").reset_index(drop=True)
+
+
+def save_stage4_verdicts(df: pd.DataFrame, path: Path = STAGE4_VERDICTS_CSV) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    out = df.copy()
+    for c in STAGE4_COLUMNS:
+        if c not in out.columns:
+            out[c] = None
+    out = out[STAGE4_COLUMNS]
+    out = out.sort_values(["reviewed_at", "unique_identifier"], kind="mergesort")
+    out = out.drop_duplicates(subset=["unique_identifier"], keep="last")
+    out = out.sort_values("unique_identifier").reset_index(drop=True)
+    out.to_csv(path, index=False)
+    return path
+
+
 def next_shard_name(prefix: str = "batch", results_dir: Path = RESULTS_DIR) -> str:
     results_dir.mkdir(parents=True, exist_ok=True)
     existing = sorted(results_dir.glob(f"{prefix}_*.csv"))
@@ -172,6 +210,7 @@ def rebuild_sqlite(
     known_csv: Path = KNOWN_DSPLS_CSV,
     results_dir: Path = RESULTS_DIR,
     spectro_csv: Path = SPECTRO_CACHE_CSV,
+    stage4_csv: Path = STAGE4_VERDICTS_CSV,
     db_path: Path = SQLITE_DB_PATH,
 ) -> Path:
     """Deterministically rebuild `data/dspl_watch.db` from Git-tracked CSV sources."""
@@ -200,6 +239,9 @@ def rebuild_sqlite(
         spec_df = load_spectroscopy_cache(spectro_csv)
         spec_df.to_sql("spectroscopy", conn, if_exists="replace", index=False)
 
+        s4_df = load_stage4_verdicts(stage4_csv)
+        s4_df.to_sql("stage4_verdicts", conn, if_exists="replace", index=False)
+
         cur = conn.cursor()
         cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_lenses_uid ON lenses(unique_identifier);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_lenses_known ON lenses(known_status);")
@@ -207,6 +249,7 @@ def rebuild_sqlite(
         cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_res_uid ON scan_results(unique_identifier);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_res_score ON scan_results(dspl_score DESC);")
         cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_spec_uid ON spectroscopy(unique_identifier);")
+        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_s4_uid ON stage4_verdicts(unique_identifier);")
 
         # Helpful analytical views
         cur.execute(
@@ -262,10 +305,18 @@ def rebuild_sqlite(
                 s.euclid_spe_z_prob,
                 s.euclid_spe_class,
                 s.has_desi_spec,
-                s.desi_z
+                s.desi_z,
+                v4.verdict AS stage4_verdict,
+                v4.primary_failure_mode AS stage4_failure_mode,
+                v4.band_consistency AS stage4_band_consistency,
+                v4.confidence AS stage4_confidence,
+                v4.session_id AS stage4_session_id,
+                v4.reviewed_at AS stage4_reviewed_at,
+                v4.reasoning AS stage4_reasoning
             FROM lenses l
             LEFT JOIN scan_results r ON l.unique_identifier = r.unique_identifier
-            LEFT JOIN spectroscopy s ON l.unique_identifier = s.unique_identifier;
+            LEFT JOIN spectroscopy s ON l.unique_identifier = s.unique_identifier
+            LEFT JOIN stage4_verdicts v4 ON l.unique_identifier = v4.unique_identifier;
             """
         )
         cur.execute(
@@ -274,8 +325,29 @@ def rebuild_sqlite(
             SELECT * FROM v_joined
             WHERE known_status = 'novel'
               AND scan_status = 'scored'
-              AND (veto_reason IS NULL OR TRIM(veto_reason) = '')
-            ORDER BY dspl_score DESC;
+              AND (
+                stage4_verdict IN ('SURVIVES_STRONG', 'SURVIVES_POSSIBLE')
+                OR (
+                  (veto_reason IS NULL OR TRIM(veto_reason) = '')
+                  AND COALESCE(stage4_verdict, '') != 'REJECT_IMPOSTOR'
+                )
+              )
+            ORDER BY
+              CASE stage4_verdict
+                WHEN 'SURVIVES_STRONG' THEN 0
+                WHEN 'SURVIVES_POSSIBLE' THEN 1
+                ELSE 2
+              END,
+              dspl_score DESC;
+            """
+        )
+        cur.execute(
+            """
+            CREATE VIEW IF NOT EXISTS v_stage4_impostors AS
+            SELECT * FROM v_joined
+            WHERE known_status = 'novel'
+              AND stage4_verdict = 'REJECT_IMPOSTOR'
+            ORDER BY dspl_score DESC, unique_identifier ASC;
             """
         )
         cur.execute(

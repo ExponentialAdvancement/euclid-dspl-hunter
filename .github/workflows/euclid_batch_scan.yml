@@ -66,20 +66,20 @@ jobs:
       - name: Check for new scan shards or candidate dossiers
         id: check_changes
         run: |
-          git status --porcelain data/results data/spectroscopy_cache.csv reports/dspl_digest.md Candidates
-          if [ -n "$(git status --porcelain data/results data/spectroscopy_cache.csv reports/dspl_digest.md Candidates)" ]; then
+          git status --porcelain data/results data/spectroscopy_cache.csv data/stage4_verdicts.csv reports/dspl_digest.md Candidates Impostors
+          if [ -n "$(git status --porcelain data/results data/spectroscopy_cache.csv data/stage4_verdicts.csv reports/dspl_digest.md Candidates Impostors)" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "No unscanned lenses remaining — clean no-op exit."
           fi
 
-      - name: Commit text CSV shards, digest markdown, and Candidates/ dossiers
+      - name: Commit text CSV shards, digest markdown, Candidates/, and Impostors/ archive
         if: steps.check_changes.outputs.changed == 'true'
         run: |
           git config user.name "euclid-dspl-bot"
           git config user.email "euclid-dspl-bot@users.noreply.github.com"
-          git add data/results data/spectroscopy_cache.csv reports/dspl_digest.md Candidates
+          git add data/results data/spectroscopy_cache.csv data/stage4_verdicts.csv reports/dspl_digest.md Candidates Impostors
           git commit -m "chore(scan): automated Euclid DR1 DSPL batch update"
           git push
 

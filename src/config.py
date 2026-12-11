@@ -15,11 +15,13 @@ NPZ_CACHE_DIR = CUTOUTS_DIR / "top_cache"
 AGENT_BUNDLES_DIR = DATA_DIR / "agent_bundles"
 KNOWN_DSPLS_CSV = DATA_DIR / "known_dspls.csv"
 CATALOG_COMPACT_CSV = DATA_DIR / "eclipse_index.csv"
+STAGE4_VERDICTS_CSV = DATA_DIR / "stage4_verdicts.csv"
 SQLITE_DB_PATH = DATA_DIR / "dspl_watch.db"
 
 REPORTS_DIR = REPO_ROOT / "reports"
 REPORTS_ASSETS_DIR = REPORTS_DIR / "assets"
 CANDIDATES_DIR = REPO_ROOT / "Candidates"
+IMPOSTORS_DIR = REPO_ROOT / "Impostors"
 
 # ECLIPSE dr1_v5_northup public release URLs
 ECLIPSE_BASE_URL = "https://euclid-eclipse-lenses.org"
@@ -54,4 +56,4 @@ USER_AGENT = "euclid-dspl-hunter/0.1 (public scientific research; +https://githu
 HTTP_TIMEOUT_SEC = 45
 
 # Scoring schema version (bump whenever feature extraction changes)
-SCORER_VERSION = "v1.2"
+SCORER_VERSION = "v1.3"

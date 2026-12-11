@@ -23,6 +23,7 @@ from typing import Any
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.colors import TwoSlopeNorm
 from matplotlib.gridspec import GridSpec
 from matplotlib.patches import Circle, Ellipse
 import numpy as np
@@ -31,6 +32,7 @@ import pandas as pd
 from src.config import (
     CANDIDATES_DIR,
     ECLIPSE_BASE_URL,
+    IMPOSTORS_DIR,
     NPZ_CACHE_DIR,
     PIXEL_SCALE_ARCSEC,
     PSF_FWHM_ARCSEC,
@@ -45,7 +47,14 @@ from src.db import (
     rebuild_sqlite,
     save_spectroscopy_cache,
 )
-from src.dspl_scorer import DSPLScoreOutput, score_lens_bundle, to_microjy
+from src.dspl_scorer import (
+    DSPLScoreOutput,
+    _ring_azimuthal_stats,
+    compute_elliptical_polar_coords,
+    score_lens_bundle,
+    to_microjy,
+    unwrap_to_polar,
+)
 from src.fetch_euclid import HybridEuclidFetcher, LensCutoutBundle, load_compact_npz, save_compact_npz
 from src.sersic_subtract import SubtractionResult, _sky_center_to_pixel, subtract_deflector_bundle
 
@@ -458,6 +467,200 @@ def render_6panel_diagnostic(
     return out_png
 
 
+def _compute_band_ring_stats(
+    band: str,
+    snr_map: np.ndarray,
+    flux_ujy: np.ndarray,
+    r_ell: np.ndarray,
+    theta_ell: np.ndarray,
+    mask: np.ndarray,
+    artefact_mask: np.ndarray | None,
+    r_target: float | None,
+    prefix: str,
+) -> dict[str, Any]:
+    """Extract per-band quantitative diagnostics on a single ring annulus `|r_ell - R| <= 0.22"`."""
+    if r_target is None or not np.isfinite(r_target):
+        return {
+            f"{prefix}_peak_snr": None,
+            f"{prefix}_max_snr": None,
+            f"{prefix}_min_snr": None,
+            f"{prefix}_sum_flux_ujy": None,
+            f"{prefix}_n_pix_gt3": 0,
+            f"{prefix}_az_cov_deg": 0.0,
+            f"{prefix}_artefact_frac": 0.0,
+        }
+    ann_raw = np.abs(r_ell - float(r_target)) <= 0.22
+    art_frac = (
+        float(np.mean(artefact_mask[ann_raw]))
+        if (artefact_mask is not None and artefact_mask.shape == r_ell.shape and np.any(ann_raw))
+        else 0.0
+    )
+    ann = ann_raw & (~mask) & np.isfinite(snr_map) & np.isfinite(flux_ujy)
+    if not np.any(ann):
+        return {
+            f"{prefix}_peak_snr": 0.0,
+            f"{prefix}_max_snr": 0.0,
+            f"{prefix}_min_snr": 0.0,
+            f"{prefix}_sum_flux_ujy": 0.0,
+            f"{prefix}_n_pix_gt3": 0,
+            f"{prefix}_az_cov_deg": 0.0,
+            f"{prefix}_artefact_frac": round(art_frac, 4),
+        }
+    vals = snr_map[ann]
+    fvals = flux_ujy[ann]
+    r_ax, _, p_band = unwrap_to_polar(snr_map, r_ell, theta_ell, mask=mask)
+    r_idx = int(np.argmin(np.abs(r_ax - float(r_target))))
+    _, az_cov_deg, _, _, _, _ = _ring_azimuthal_stats(p_band, r_idx, snr_thresh=2.0)
+    return {
+        f"{prefix}_peak_snr": round(float(np.percentile(vals, 98.0)), 3),
+        f"{prefix}_max_snr": round(float(np.max(vals)), 3),
+        f"{prefix}_min_snr": round(float(np.percentile(vals, 2.0)), 3),
+        f"{prefix}_sum_flux_ujy": round(float(np.sum(fvals)), 4),
+        f"{prefix}_n_pix_gt3": int(np.sum(vals > 3.0)),
+        f"{prefix}_az_cov_deg": round(float(az_cov_deg), 1),
+        f"{prefix}_artefact_frac": round(art_frac, 4),
+    }
+
+
+def render_individual_bands_diagnostic(
+    bundle: LensCutoutBundle,
+    subtractions: dict[str, SubtractionResult],
+    score_out: DSPLScoreOutput,
+    meta: dict[str, Any],
+    out_png: Path,
+) -> dict[str, dict[str, Any]]:
+    """Render a 2x4 individual-band diagnostic (VIS, Y, J, H raw + deflector-subtracted SNR) and return per-band stats."""
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    bands = ("VIS", "Y", "J", "H")
+    default_zp = {"VIS": 24.5, "Y": 29.8, "J": 30.1, "H": 30.0}
+    feat = score_out.features
+    pixscale = bundle.pixel_scale
+
+    ref_img = bundle.data.get("VIS", next(iter(bundle.data.values())))
+    shape = ref_img.shape
+    q_mass = float(meta.get("mass_q") or meta.get("lens_q") or 0.85)
+    pa_mass = float(meta.get("mass_pa_deg") if meta.get("mass_pa_deg") is not None else (meta.get("lens_pa_deg") or 0.0))
+    east = meta.get("mass_east_arcsec") if meta.get("mass_east_arcsec") is not None else meta.get("lens_east_arcsec")
+    north = meta.get("mass_north_arcsec") if meta.get("mass_north_arcsec") is not None else meta.get("lens_north_arcsec")
+    cy, cx = _sky_center_to_pixel(shape, east_arcsec=east, north_arcsec=north, pixscale=pixscale)
+    r_ell, theta_ell = compute_elliptical_polar_coords(shape, (cy, cx), q=q_mass, pa_east_of_north_deg=pa_mass, pixscale=pixscale)
+
+    r1 = feat.get("r1_arcsec")
+    r2 = feat.get("r2_arcsec")
+    theta_e = meta.get("theta_e")
+
+    plt.style.use("dark_background")
+    fig, axes = plt.subplots(2, 4, figsize=(18.4, 9.2), dpi=150, facecolor="#0d1117")
+    fig.subplots_adjust(left=0.025, right=0.935, top=0.88, bottom=0.04, hspace=0.22, wspace=0.10)
+    norm_snr = TwoSlopeNorm(vmin=-6.0, vcenter=0.0, vmax=10.0)
+    per_band_metrics: dict[str, dict[str, Any]] = {}
+    last_snr_im = None
+
+    for col, band in enumerate(bands):
+        ax_raw = axes[0, col]
+        ax_res = axes[1, col]
+        has_band = band in bundle.data and band in subtractions
+
+        if not has_band:
+            per_band_metrics[band] = {"present": False, "sub_method": None, "central_chi2_red": None}
+            for ax_empty, lbl in ((ax_raw, f"{band} Raw"), (ax_res, f"{band} Sub SNR")):
+                ax_empty.set_facecolor("#161b22")
+                ax_empty.text(0.5, 0.5, "BAND MISSING", transform=ax_empty.transAxes, ha="center", va="center", color="#f85149", fontsize=11, fontweight="bold")
+                ax_empty.set_title(lbl, fontsize=10.5, fontweight="bold", color="#f0f6fc")
+                ax_empty.set_xticks([])
+                ax_empty.set_yticks([])
+            continue
+
+        raw_img = bundle.data[band]
+        sub_res = subtractions[band]
+        rms_img = bundle.rms.get(band, np.ones_like(raw_img))
+        snr_map = sub_res.lens_residual / np.maximum(rms_img, 1e-6)
+        flux_ujy = to_microjy(sub_res.lens_residual, bundle.magzero.get(band, default_zp[band]))
+
+        band_mask = np.zeros(raw_img.shape, dtype=bool)
+        if bundle.artefact_mask is not None and bundle.artefact_mask.shape == raw_img.shape:
+            band_mask |= bundle.artefact_mask & (r_ell > 0.35)
+        if sub_res.model_support_mask is not None and sub_res.model_support_mask.shape == raw_img.shape:
+            band_mask |= ~sub_res.model_support_mask
+        if score_out.companion_mask is not None and score_out.companion_mask.shape == raw_img.shape:
+            band_mask |= score_out.companion_mask
+
+        r1_stats = _compute_band_ring_stats(band, snr_map, flux_ujy, r_ell, theta_ell, band_mask, bundle.artefact_mask, r1, "r1")
+        r2_stats = _compute_band_ring_stats(band, snr_map, flux_ujy, r_ell, theta_ell, band_mask, bundle.artefact_mask, r2, "r2")
+        chi2_b = round(float(sub_res.central_chi2_red), 3) if np.isfinite(sub_res.central_chi2_red) else None
+        per_band_metrics[band] = {
+            "present": True,
+            "sub_method": sub_res.method,
+            "central_chi2_red": chi2_b,
+            **r1_stats,
+            **r2_stats,
+        }
+
+        # Row 1: Raw cutout (asinh)
+        ax_raw.imshow(_asinh_norm(raw_img, 10.0, 99.5, soft=0.10), origin="lower", cmap="bone", interpolation="nearest")
+        if r1 is not None and np.isfinite(r1):
+            _add_ellipse_arcsec(ax_raw, cx, cy, float(r1), q_mass, pa_mass, pixscale, ec="#00e5ff", ls="--", lw=1.2, alpha=0.85)
+        if r2 is not None and np.isfinite(r2):
+            _add_ellipse_arcsec(ax_raw, cx, cy, float(r2), q_mass, pa_mass, pixscale, ec="#ff4dff", ls="--", lw=1.2, alpha=0.85)
+        if band == "VIS":
+            sb_len = 1.0 / pixscale
+            ax_raw.plot([8, 8 + sb_len], [8, 8], color="white", lw=2.0)
+            ax_raw.text(8 + sb_len / 2, 11.5, '1.0"', color="white", ha="center", fontsize=8, fontweight="bold")
+            ax_raw.annotate("", xy=(shape[1] - 12, 22), xytext=(shape[1] - 12, 10), arrowprops=dict(arrowstyle="->", color="white", lw=1.3))
+            ax_raw.text(shape[1] - 12, 24, "N", color="white", ha="center", fontsize=7.5, fontweight="bold")
+            ax_raw.annotate("", xy=(shape[1] - 24, 10), xytext=(shape[1] - 12, 10), arrowprops=dict(arrowstyle="->", color="white", lw=1.3))
+            ax_raw.text(shape[1] - 27, 10, "E", color="white", va="center", fontsize=7.5, fontweight="bold")
+        ax_raw.set_title(f"{band} Raw (FWHM {PSF_FWHM_ARCSEC[band]:.2f}\")", fontsize=10.5, fontweight="bold", color="#f0f6fc")
+        ax_raw.set_xticks([])
+        ax_raw.set_yticks([])
+
+        # Row 2: Deflector-subtracted SNR (diverging RdBu_r: blue=negative moat, red=positive arc)
+        last_snr_im = ax_res.imshow(snr_map, origin="lower", cmap="RdBu_r", norm=norm_snr, interpolation="nearest")
+        if theta_e is not None and np.isfinite(theta_e):
+            _add_ellipse_arcsec(ax_res, cx, cy, float(theta_e), q_mass, pa_mass, pixscale, ec="white", ls="--", lw=1.0, alpha=0.8)
+        if r1 is not None and np.isfinite(r1):
+            _add_ellipse_arcsec(ax_res, cx, cy, float(r1), q_mass, pa_mass, pixscale, ec="#00e5ff", ls="-", lw=1.4)
+        if r2 is not None and np.isfinite(r2):
+            _add_ellipse_arcsec(ax_res, cx, cy, float(r2), q_mass, pa_mass, pixscale, ec="#ff4dff", ls="-", lw=1.4)
+        if score_out.companion_mask is not None and np.any(score_out.companion_mask):
+            ax_res.contour(score_out.companion_mask.astype(float), levels=[0.5], colors=["#ffd166"], linewidths=1.0, linestyles="--")
+        if bundle.artefact_mask is not None and np.any(bundle.artefact_mask):
+            ax_res.contour(bundle.artefact_mask.astype(float), levels=[0.5], colors=["#3fb950"], linewidths=0.9, linestyles=":")
+
+        warn_tags = []
+        if r1_stats["r1_sum_flux_ujy"] is not None and r1_stats["r1_sum_flux_ujy"] <= 0:
+            warn_tags.append("R1 FLUX<=0!")
+        if r2_stats["r2_sum_flux_ujy"] is not None and r2_stats["r2_sum_flux_ujy"] <= 0:
+            warn_tags.append("R2 FLUX<=0!")
+        warn_str = (" | " + " ".join(warn_tags)) if warn_tags else ""
+        r1_lbl = f"R1: {r1_stats['r1_peak_snr']:+.1f}/{r1_stats['r1_min_snr']:+.1f}σ ({r1_stats['r1_n_pix_gt3']}px)" if r1_stats["r1_peak_snr"] is not None else "R1: —"
+        r2_lbl = f"R2: {r2_stats['r2_peak_snr']:+.1f}/{r2_stats['r2_min_snr']:+.1f}σ ({r2_stats['r2_n_pix_gt3']}px)" if r2_stats["r2_peak_snr"] is not None else "R2: —"
+        ax_res.set_title(f"{band} Sub ({sub_res.method}{warn_str})\n{r1_lbl} | {r2_lbl}", fontsize=8.8, fontweight="bold", color="#f0f6fc")
+        ax_res.set_xticks([])
+        ax_res.set_yticks([])
+
+    if last_snr_im is not None:
+        cax = fig.add_axes([0.948, 0.08, 0.014, 0.36])
+        fig.colorbar(last_snr_im, cax=cax, label="Deflector-Subtracted SNR (blue=neg, red=pos)")
+
+    uid = bundle.unique_identifier
+    grade = meta.get("grade", "?")
+    kstat = meta.get("known_status", "novel")
+    sc = float(feat.get("dspl_score") or 0.0)
+    badge = f"[{kstat.upper()}]" if kstat != "novel" else "[NOVEL CANDIDATE]"
+    r_str = f'R1={r1:.2f}", R2={r2:.2f}"' if (r1 and r2) else "Single/No dual ring"
+    fig.suptitle(
+        f"{uid} {badge} | Individual Bands (VIS / Y / J / H) | Grade {grade} | Score: {sc:.1f}/100 | {r_str}",
+        fontsize=12.5,
+        fontweight="bold",
+        color="#ffffff",
+        y=0.96,
+    )
+    fig.savefig(out_png, dpi=150, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    return per_band_metrics
+
+
 def _format_num(val: Any, fmt: str = ".2f", default: str = "—") -> str:
     if val is None or (isinstance(val, float) and not np.isfinite(val)):
         return default
@@ -465,6 +668,26 @@ def _format_num(val: Any, fmt: str = ".2f", default: str = "—") -> str:
         return format(float(val), fmt)
     except Exception:
         return default
+
+
+def _stage4_badge(val: Any) -> str:
+    s = "" if val is None else str(val).strip()
+    if s == "SURVIVES_STRONG":
+        return "Stage 4: GOLD"
+    if s == "SURVIVES_POSSIBLE":
+        return "Stage 4: POSSIBLE"
+    if s == "INCONCLUSIVE":
+        return "Stage 4: INCONCLUSIVE"
+    if s == "REJECT_IMPOSTOR":
+        return "Stage 4: REJECTED"
+    return "Pending Stage 4"
+
+
+def _clean_text(val: Any) -> str:
+    if val is None or (isinstance(val, float) and not np.isfinite(val)):
+        return ""
+    s = str(val).strip()
+    return "" if s.lower() == "nan" else s
 
 
 def write_candidate_dossier(
@@ -549,11 +772,18 @@ def write_candidate_dossier(
             f"(prob `{_format_num(r.get('euclid_spe_z_prob'), '.2f')}`, class `{r.get('euclid_spe_class') or 'N/A'}`)"
         )
 
+    s4_verdict = _clean_text(r.get("stage4_verdict"))
+    s4_badge = _stage4_badge(s4_verdict)
+    s4_reason = _clean_text(r.get("stage4_reasoning"))
+    s4_line = f"\n> **Stage 4 Review:** `{s4_badge}`"
+    if s4_reason:
+        s4_line += f" — {s4_reason}"
+
     md = f"""# Candidate #{rank}: {uid}
 
 > **Status:** Undocumented Novel DSPL Candidate (not in `arXiv:2611.20166`, pre-Euclid DSPL catalogs, or ECLIPSE consensus DSPL tags)  
-> **DSPL Score:** `{_format_num(r.get('dspl_score'), '.1f')} / 100` &nbsp;|&nbsp; **ECLIPSE Grade:** `{r.get('grade', '?')}` &nbsp;|&nbsp; **Coordinates (ICRS):** `{ra:.6f}, {dec:.6f}`  
-> **Quick Links:** [ECLIPSE Gallery Page]({eclipse_url}) &nbsp;·&nbsp; [ESASky Viewer]({esasky_url})
+> **DSPL Score:** `{_format_num(r.get('dspl_score'), '.1f')} / 100` &nbsp;|&nbsp; **ECLIPSE Grade:** `{r.get('grade', '?')}` &nbsp;|&nbsp; **Stage 4:** `{s4_badge}` &nbsp;|&nbsp; **Coordinates (ICRS):** `{ra:.6f}, {dec:.6f}`  
+> **Quick Links:** [ECLIPSE Gallery Page]({eclipse_url}) &nbsp;·&nbsp; [ESASky Viewer]({esasky_url}){s4_line}
 
 ![6-panel diagnostic for {uid}](diagnostic_6panel.png)
 
@@ -614,27 +844,73 @@ def write_candidates_index(promoted_rows: pd.DataFrame, candidates_dir: Path = C
         "Each folder below contains a self-contained visual report (`REPORT.md`), 6-panel diagnostic figure "
         "(`diagnostic_6panel.png`), and machine-readable physics metrics (`evidence.json`) for top-ranked "
         "**undocumented** Euclid DR1 ECLIPSE systems (excluded from `arXiv:2611.20166`, pre-Euclid DSPL catalogs, "
-        "and ECLIPSE consensus DSPL tags).",
+        "ECLIPSE consensus DSPL tags, and Stage 4 `REJECT_IMPOSTOR` rejections). Verified Stage 4 survivors "
+        "(`SURVIVES_STRONG` / `SURVIVES_POSSIBLE`) are permanently pinned at the top.",
         "",
-        "| Rank | Candidate ID | Grade | Score | $R_1$ / $R_2$ ($R_2/R_1$) | $\\Delta(\\text{VIS}-H)$ | SP Res (σ) | $\\lambda^*$ (Gain) | DR1 Spec | Visual Dossier |",
-        "| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
+        "| Rank | Candidate ID | Stage 4 | Grade | Score | $R_1$ / $R_2$ ($R_2/R_1$) | $\\Delta(\\text{VIS}-H)$ | SP Res (σ) | $\\lambda^*$ (Gain) | DR1 Spec | Visual Dossier |",
+        "| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
     ]
     for idx, (_, r) in enumerate(promoted_rows.iterrows(), start=1):
         uid = str(r["unique_identifier"])
         sp_s = max(float(r.get("snr_r1_sp_res") or 0.0), float(r.get("snr_r2_sp_res") or 0.0))
         spec_badge = f"z={_format_num(r.get('euclid_spe_z'), '.3f')}" if r.get("has_euclid_spec") in (True, 1) else "No"
+        s4_badge = _stage4_badge(r.get("stage4_verdict"))
         lines.append(
-            f"| {idx} | **{uid}** | {r.get('grade', '?')} | `{_format_num(r.get('dspl_score'), '.1f')}` "
+            f"| {idx} | **{uid}** | `{s4_badge}` | {r.get('grade', '?')} | `{_format_num(r.get('dspl_score'), '.1f')}` "
             f"| `{_format_num(r.get('r1_arcsec'))}\"` / `{_format_num(r.get('r2_arcsec'))}\"` (`{_format_num(r.get('r_ratio'))}`) "
             f"| `{_format_num(r.get('delta_color_vis_h'))}` mag | `{sp_s:.1f}` "
             f"| `{_format_num(r.get('raytrace_lambda_best'))}` (`{_format_num(r.get('raytrace_gain'))}`) "
             f"| {spec_badge} | [Open Report]({uid}/REPORT.md) |"
         )
     if promoted_rows.empty:
-        lines.append("| — | *No novel candidates above threshold yet* | — | — | — | — | — | — | — | — |")
+        lines.append("| — | *No novel candidates above threshold yet* | — | — | — | — | — | — | — | — | — |")
 
     lines.append("")
     out = candidates_dir / "README.md"
+    out.write_text("\n".join(lines), encoding="utf-8")
+    return out
+
+
+def write_impostors_index(impostor_rows: pd.DataFrame, impostors_dir: Path = IMPOSTORS_DIR) -> Path:
+    """Write `Impostors/README.md` archiving all Stage 4 rejected false positives."""
+    impostors_dir.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "# Stage 4 Rejected Impostors — Permanent Quarantine Archive",
+        "",
+        "Lenses listed below were visually audited in Stage 4 (6-panel + individual `VIS`, `Y`, `J`, `H` frames) "
+        "and debunked as `REJECT_IMPOSTOR`. They remain permanently marked `scored` in `data/results/*.csv` "
+        "(so `v_unscanned_queue` never re-scans them) and `REJECT_IMPOSTOR` in `data/stage4_verdicts.csv` "
+        "(so they are permanently excluded from `Candidates/`, the digest leaderboard, and future Stage 4 batches).",
+        "",
+        f"**Total Quarantined:** `{len(impostor_rows)}`",
+        "",
+        "| # | ID | Grade | Auto Score | $R_1$ / $R_2$ | Failure Mode | Band Consistency | Session | Links | Debunking Summary |",
+        "| :---: | :--- | :---: | :---: | :---: | :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for idx, (_, r) in enumerate(impostor_rows.iterrows(), start=1):
+        uid = str(r["unique_identifier"])
+        tile_id = _clean_text(r.get("tile_id"))
+        ra = float(r.get("ra_deg") or 0.0)
+        dec = float(r.get("dec_deg") or 0.0)
+        eclipse_url = f"{ECLIPSE_BASE_URL}/lens.html?id={tile_id}" if tile_id else ECLIPSE_BASE_URL
+        esasky_url = f"https://sky.esa.int/esasky/?target={ra:.6f}%20{dec:.6f}&fov=0.008"
+        reason = _clean_text(r.get("stage4_reasoning")).replace("|", "/").replace("\n", " ")
+        if len(reason) > 160:
+            reason = reason[:157].rstrip() + "..."
+        lines.append(
+            f"| {idx} | **{uid}** | {r.get('grade', '?')} | `{_format_num(r.get('dspl_score'), '.1f')}` "
+            f"| `{_format_num(r.get('r1_arcsec'))}\"` / `{_format_num(r.get('r2_arcsec'))}\"` "
+            f"| `{_clean_text(r.get('stage4_failure_mode')) or '—'}` "
+            f"| `{_clean_text(r.get('stage4_band_consistency')) or '—'}` "
+            f"| `{_clean_text(r.get('stage4_session_id')) or '—'}` "
+            f"| [ECLIPSE]({eclipse_url}) · [ESASky]({esasky_url}) "
+            f"| {reason or '—'} |"
+        )
+    if impostor_rows.empty:
+        lines.append("| — | *No Stage 4 impostors quarantined yet* | — | — | — | — | — | — | — | — |")
+
+    lines.append("")
+    out = impostors_dir / "README.md"
     out.write_text("\n".join(lines), encoding="utf-8")
     return out
 
@@ -677,6 +953,9 @@ def _render_html_dashboard(
         spec_txt = f"NISP z={_format_num(r.get('euclid_spe_z'), '.3f')}" if has_spec else "No DR1 NISP spec"
         eclipse_url = f"{ECLIPSE_BASE_URL}/lens.html?id={tile_id}" if tile_id else ECLIPSE_BASE_URL
         esasky_url = f"https://sky.esa.int/esasky/?target={ra:.6f}%20{dec:.6f}&fov=0.008"
+        s4_verdict = _clean_text(r.get("stage4_verdict"))
+        s4_badge = _stage4_badge(s4_verdict)
+        s4_cls = "grade-A" if s4_verdict == "SURVIVES_STRONG" else ("spec-yes" if s4_verdict == "SURVIVES_POSSIBLE" else "spec-no")
         dossier_link = f"<a class='pill pill-accent' href='../Candidates/{uid}/REPORT.md'>Dossier</a>" if uid in promoted_uids else ""
 
         cards_html.append(
@@ -687,6 +966,7 @@ def _render_html_dashboard(
                   <span class="rank">#{rank}</span>
                   <strong>{html.escape(uid)}</strong>
                   <span class="badge grade-{html.escape(grade)}">Grade {html.escape(grade)}</span>
+                  <span class="badge {s4_cls}">{html.escape(s4_badge)}</span>
                   <span class="badge {'spec-yes' if has_spec else 'spec-no'}">{html.escape(spec_txt)}</span>
                 </div>
                 <div class="score-box">Score <span>{sc:.1f}</span></div>
@@ -820,14 +1100,15 @@ def _render_markdown_digest(top_df: pd.DataFrame, stats: dict[str, Any], bench_d
         "",
         f"## Top {len(top_df)} Novel Undocumented Candidates",
         "",
-        "| Rank | ID | Grade | Score | $R_1$ / $R_2$ ($R_2/R_1$) | $\\theta_E$ | $\\Delta(\\text{VIS}-H)$ | SP Res (σ) | $\\lambda^*$ (Gain) | NISP Spec |",
-        "| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Rank | ID | Stage 4 | Grade | Score | $R_1$ / $R_2$ ($R_2/R_1$) | $\\theta_E$ | $\\Delta(\\text{VIS}-H)$ | SP Res (σ) | $\\lambda^*$ (Gain) | NISP Spec |",
+        "| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for rank, (_, r) in enumerate(top_df.iterrows(), start=1):
         sp_s = max(float(r.get("snr_r1_sp_res") or 0.0), float(r.get("snr_r2_sp_res") or 0.0))
         spec_txt = f"z={_format_num(r.get('euclid_spe_z'), '.3f')}" if r.get("has_euclid_spec") in (True, 1, "True") else "No"
+        s4_badge = _stage4_badge(r.get("stage4_verdict"))
         lines.append(
-            f"| {rank} | **{r['unique_identifier']}** | {r.get('grade', '?')} | `{_format_num(r.get('dspl_score'), '.1f')}` "
+            f"| {rank} | **{r['unique_identifier']}** | `{s4_badge}` | {r.get('grade', '?')} | `{_format_num(r.get('dspl_score'), '.1f')}` "
             f"| `{_format_num(r.get('r1_arcsec'))}\"` / `{_format_num(r.get('r2_arcsec'))}\"` (`{_format_num(r.get('r_ratio'))}`) "
             f"| `{_format_num(r.get('theta_e'))}\"` | `{_format_num(r.get('delta_color_vis_h'))}` "
             f"| `{sp_s:.1f}` | `{_format_num(r.get('raytrace_lambda_best'))}` (`{_format_num(r.get('raytrace_gain'))}`) | {spec_txt} |"
@@ -843,13 +1124,18 @@ def build_digest(
     skip_spectroscopy: bool = False,
     allow_fetch_missing: bool = True,
     db_path: Path = SQLITE_DB_PATH,
+    reports_dir: Path = REPORTS_DIR,
+    candidates_dir: Path = CANDIDATES_DIR,
+    impostors_dir: Path = IMPOSTORS_DIR,
 ) -> dict[str, Any]:
-    """Generate top-30 6-panel PNGs, HTML/MD digest, spectroscopy flags, and `Candidates/` dossiers."""
+    """Generate top-30 6-panel PNGs, HTML/MD digest, spectroscopy flags, `Candidates/` dossiers, and `Impostors/` archive."""
     if db_path == SQLITE_DB_PATH or not db_path.exists():
         rebuild_sqlite(db_path=db_path)
-    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-    REPORTS_ASSETS_DIR.mkdir(parents=True, exist_ok=True)
-    CANDIDATES_DIR.mkdir(parents=True, exist_ok=True)
+    assets_dir = reports_dir / "assets"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    candidates_dir.mkdir(parents=True, exist_ok=True)
+    impostors_dir.mkdir(parents=True, exist_ok=True)
 
     top_df = query_df(f"SELECT * FROM v_novel_leaderboard LIMIT {int(top_n)}", db_path=db_path)
     bench_df = query_df("SELECT * FROM v_benchmark_recall ORDER BY known_status", db_path=db_path)
@@ -869,12 +1155,19 @@ def build_digest(
             rebuild_sqlite(db_path=db_path)
         top_df = query_df(f"SELECT * FROM v_novel_leaderboard LIMIT {int(top_n)}", db_path=db_path)
 
-    # Render 6-panel PNGs for top-30 (from compact .npz cache, fetching only if missing)
+    # Ensure ALL Stage 4 verified survivors (SURVIVES_STRONG / SURVIVES_POSSIBLE) are included even if > top_n
+    pinned_df = query_df(
+        "SELECT * FROM v_novel_leaderboard WHERE stage4_verdict IN ('SURVIVES_STRONG', 'SURVIVES_POSSIBLE')",
+        db_path=db_path,
+    )
+    render_df = pd.concat([pinned_df, top_df], ignore_index=True).drop_duplicates(subset=["unique_identifier"], keep="first")
+
+    # Render 6-panel PNGs for top-30 + pinned survivors (from compact .npz cache, fetching only if missing)
     fetcher = HybridEuclidFetcher(allow_esa_fallback=True) if allow_fetch_missing else None
     keep_pngs: set[str] = set()
-    for _, row in top_df.iterrows():
+    for _, row in render_df.iterrows():
         uid = str(row["unique_identifier"])
-        png_path = REPORTS_ASSETS_DIR / f"{uid}_6panel.png"
+        png_path = assets_dir / f"{uid}_6panel.png"
         keep_pngs.add(png_path.name)
         bundle = load_compact_npz(uid, NPZ_CACHE_DIR)
         if bundle is None and fetcher is not None:
@@ -888,40 +1181,52 @@ def build_digest(
             score_out = score_lens_bundle(bundle, subs, lens_meta=row.to_dict())
             render_6panel_diagnostic(bundle, subs, score_out, row.to_dict(), png_path)
 
-    # Prune stale PNGs that fell out of top-30
-    for existing in REPORTS_ASSETS_DIR.glob("*_6panel.png"):
+    # Prune stale PNGs that fell out of top-30 (and any rejected Stage 4 impostors)
+    for existing in assets_dir.glob("*_6panel.png"):
         if existing.name not in keep_pngs:
             existing.unlink(missing_ok=True)
 
-    # Promote ONLY strictly unvetoed novel candidates above threshold into `Candidates/<uid>/`
-    veto_col = top_df["veto_reason"].fillna("").astype(str).str.strip() if "veto_reason" in top_df.columns else pd.Series("", index=top_df.index)
-    promoted = top_df[
-        (pd.to_numeric(top_df["dspl_score"], errors="coerce").fillna(0.0) >= candidate_min_score)
+    # Promote ALL Stage 4 survivors unconditionally, then fill remaining slots up to max(max_candidates, len(pinned))
+    s4_col = render_df["stage4_verdict"].fillna("").astype(str).str.strip() if "stage4_verdict" in render_df.columns else pd.Series("", index=render_df.index)
+    veto_col = render_df["veto_reason"].fillna("").astype(str).str.strip() if "veto_reason" in render_df.columns else pd.Series("", index=render_df.index)
+    pinned_rows = render_df[s4_col.isin(["SURVIVES_STRONG", "SURVIVES_POSSIBLE"])]
+    unreviewed_pool = render_df[
+        (~s4_col.isin(["SURVIVES_STRONG", "SURVIVES_POSSIBLE", "REJECT_IMPOSTOR"]))
+        & (pd.to_numeric(render_df["dspl_score"], errors="coerce").fillna(0.0) >= candidate_min_score)
         & ((veto_col == "") | (veto_col.str.lower() == "nan"))
-    ].head(max_candidates)
+    ]
+    n_fill = max(0, max_candidates - len(pinned_rows))
+    promoted = pd.concat([pinned_rows, unreviewed_pool.head(n_fill)], ignore_index=True)
+
     promoted_uids: set[str] = set()
     for rank, (_, r) in enumerate(promoted.iterrows(), start=1):
         uid = str(r["unique_identifier"])
-        png_path = REPORTS_ASSETS_DIR / f"{uid}_6panel.png"
+        png_path = assets_dir / f"{uid}_6panel.png"
         if png_path.exists():
-            write_candidate_dossier(r, png_path, rank=rank, candidates_dir=CANDIDATES_DIR)
+            write_candidate_dossier(r, png_path, rank=rank, candidates_dir=candidates_dir)
             promoted_uids.add(uid)
-    # Remove stale candidate folders that were vetoed or fell out of the promoted list
-    for existing_dir in CANDIDATES_DIR.iterdir():
+    # Remove stale candidate folders (including newly rejected Stage 4 impostors)
+    for existing_dir in candidates_dir.iterdir():
         if existing_dir.is_dir() and existing_dir.name not in promoted_uids:
             shutil.rmtree(existing_dir, ignore_errors=True)
-    write_candidates_index(promoted[promoted["unique_identifier"].isin(promoted_uids)], candidates_dir=CANDIDATES_DIR)
+    write_candidates_index(promoted[promoted["unique_identifier"].isin(promoted_uids)], candidates_dir=candidates_dir)
+
+    # Archive all Stage 4 rejected impostors into `Impostors/README.md`
+    impostors_df = query_df("SELECT * FROM v_stage4_impostors", db_path=db_path)
+    write_impostors_index(impostors_df, impostors_dir=impostors_dir)
 
     # Emit HTML (both dspl_digest.html and index.html for GitHub Pages) & Markdown digest
-    _render_html_dashboard(top_df, counts, bench_df, promoted_uids, REPORTS_DIR / "dspl_digest.html")
-    shutil.copy2(REPORTS_DIR / "dspl_digest.html", REPORTS_DIR / "index.html")
-    _render_markdown_digest(top_df, counts, bench_df, REPORTS_DIR / "dspl_digest.md")
+    _render_html_dashboard(top_df, counts, bench_df, promoted_uids, reports_dir / "dspl_digest.html")
+    shutil.copy2(reports_dir / "dspl_digest.html", reports_dir / "index.html")
+    _render_markdown_digest(top_df, counts, bench_df, reports_dir / "dspl_digest.md")
 
     return {
         "n_scored": int(counts.get("n_scored") or 0),
         "n_total": int(counts.get("n_total") or 0),
         "n_top_rendered": len(keep_pngs),
         "n_candidates_promoted": len(promoted_uids),
+        "n_stage4_survivors": int(len(pinned_rows)),
+        "n_stage4_impostors": int(len(impostors_df)),
     }
 
 

@@ -1,4 +1,4 @@
-"""Stage 3B: Physics-Based Double-Source-Plane Lens (DSPL) Scorer (v1.2).
+"""Stage 3B: Physics-Based Double-Source-Plane Lens (DSPL) Scorer (v1.3).
 
 First-principles gravitational lensing & signal-processing diagnostics:
 1. Calibrated AB microJansky flux conversion using per-HDU `MAGZERO`.
@@ -426,7 +426,7 @@ def _measure_annulus_ab_color(
     mask: np.ndarray | None = None,
     half_width: float = 0.22,
 ) -> float:
-    """Measure calibrated AB color (band1 - band2) over unmasked positive arc pixels near `r_target`."""
+    """Measure calibrated AB color (band1 - band2) over unmasked arc pixels, rejecting oversubtraction moats."""
     ann = (np.abs(r_ell - r_target) <= half_width) & np.isfinite(flux1_ujy) & np.isfinite(flux2_ujy)
     if mask is not None:
         ann &= ~mask
@@ -434,14 +434,28 @@ def _measure_annulus_ab_color(
         return float("nan")
     arc = ann & (weight_snr > 1.5)
     sel = arc if int(np.sum(arc)) >= 6 else ann
+    n_sel = int(np.sum(sel))
     f1 = float(np.sum(flux1_ujy[sel]))
     f2 = float(np.sum(flux2_ujy[sel]))
-    if f1 <= 0 or f2 <= 0:
-        floor1 = max(float(np.std(flux1_ujy[ann])) * 0.5, 1e-4)
-        floor2 = max(float(np.std(flux2_ujy[ann])) * 0.5, 1e-4)
-        f1 = max(f1, floor1)
-        f2 = max(f2, floor2)
-    return float(np.clip(-2.5 * np.log10(f1 / f2), -4.0, 5.0))
+
+    def _sum_sigma(vals_ann: np.ndarray) -> float:
+        med = float(np.median(vals_ann))
+        mad = float(np.median(np.abs(vals_ann - med)))
+        pix_sig = 1.4826 * mad if mad > 0.0 else float(np.std(vals_ann))
+        pix_sig = max(pix_sig, 1e-4)
+        return float(np.sqrt(max(n_sel, 1)) * pix_sig)
+
+    sum_sig1 = _sum_sigma(flux1_ujy[ann])
+    sum_sig2 = _sum_sigma(flux2_ujy[ann])
+
+    # Significant negative flux indicates an oversubtraction moat -> invalidate color instead of clamping!
+    if f1 < -2.5 * sum_sig1 or f2 < -2.5 * sum_sig2:
+        return float("nan")
+
+    # Genuine faint non-detection uses honest 2-sigma integrated annulus upper limit
+    f1 = max(f1, 2.0 * sum_sig1)
+    f2 = max(f2, 2.0 * sum_sig2)
+    return float(np.clip(-2.5 * np.log10(f1 / f2), -3.5, 4.5))
 
 
 def _rescaled_raytrace_test(

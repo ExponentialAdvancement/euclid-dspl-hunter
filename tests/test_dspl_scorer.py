@@ -7,6 +7,7 @@ import pandas as pd
 from scipy.ndimage import gaussian_filter
 
 from src.dspl_scorer import (
+    _measure_annulus_ab_color,
     compute_composite_score,
     compute_elliptical_polar_coords,
     compute_ring_tangentiality_2d,
@@ -248,3 +249,16 @@ def test_v12_companion_masking_and_hard_veto_enforcement():
         s, v = compute_composite_score({**clean_base, **overrides})
         assert expected_tag in v, f"Expected {expected_tag} in veto_reason, got {v!r}"
         assert s < 25.0, f"Vetoed candidate ({expected_tag}) must be capped < 25.0, got {s}"
+
+
+def test_v13_negative_oversubtraction_moat_returns_nan_color():
+    """Verify negative H-band oversubtraction moats return NaN rather than clamping to 4-5 mag."""
+    n = 60
+    r_ell, _ = compute_elliptical_polar_coords((n, n), (29.5, 29.5), q=1.0, pa_east_of_north_deg=0.0)
+    rng = np.random.default_rng(7)
+    vis_flux = 3.0 * np.exp(-0.5 * ((r_ell - 1.5) / 0.12) ** 2) + rng.normal(0.0, 0.05, (n, n))
+    # Deep negative oversubtraction moat along r_ell=1.5 in H
+    h_moat = -1.5 * np.exp(-0.5 * ((r_ell - 1.5) / 0.15) ** 2) + rng.normal(0.0, 0.05, (n, n))
+    weight_snr = vis_flux / 0.05
+    col = _measure_annulus_ab_color(vis_flux, h_moat, weight_snr, r_ell, 1.5)
+    assert np.isnan(col), f"Oversubtraction moat must yield NaN AB color, got {col}"
