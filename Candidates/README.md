@@ -13,9 +13,9 @@ Each folder below contains a self-contained visual report (`REPORT.md`), 6-panel
 | 7 | **EUCL-DR1-L006628** | `Pending Stage 4` | A | `80.6` | `0.60"` / `1.40"` (`2.33`) | `3.54` mag | `5.6` | `0.55` (`0.97`) | z=1.222 | [Open Report](EUCL-DR1-L006628/REPORT.md) |
 | 8 | **EUCL-DR1-L008525** | `Pending Stage 4` | B | `80.4` | `1.20"` / `1.80"` (`1.50`) | `1.34` mag | `5.4` | `0.65` (`1.48`) | z=— | [Open Report](EUCL-DR1-L008525/REPORT.md) |
 | 9 | **EUCL-DR1-L014924** | `Pending Stage 4` | A | `80.2` | `0.80"` / `1.50"` (`1.88`) | `0.52` mag | `3.9` | `2.10` (`1.21`) | z=— | [Open Report](EUCL-DR1-L014924/REPORT.md) |
-| 10 | **EUCL-DR1-L000737** | `Pending Stage 4` | A | `79.1` | `1.10"` / `1.50"` (`1.36`) | `0.61` mag | `5.8` | `0.75` (`0.60`) | z=— | [Open Report](EUCL-DR1-L000737/REPORT.md) |
-| 11 | **EUCL-DR1-L017235** | `Pending Stage 4` | A | `79.1` | `0.50"` / `1.00"` (`2.00`) | `0.97` mag | `4.7` | `0.55` (`1.00`) | z=1.538 | [Open Report](EUCL-DR1-L017235/REPORT.md) |
-| 12 | **EUCL-DR1-L019014** | `Pending Stage 4` | A | `79.1` | `0.60"` / `1.10"` (`1.83`) | `1.13` mag | `4.1` | `1.30` (`0.51`) | z=1.572 | [Open Report](EUCL-DR1-L019014/REPORT.md) |
-| 13 | **EUCL-DR1-L012033** | `Pending Stage 4` | A | `77.5` | `0.90"` / `1.60"` (`1.78`) | `0.49` mag | `7.9` | `2.15` (`1.60`) | z=0.077 | [Open Report](EUCL-DR1-L012033/REPORT.md) |
-| 14 | **EUCL-DR1-L014516** | `Pending Stage 4` | A | `76.6` | `0.90"` / `1.50"` (`1.67`) | `0.54` mag | `5.8` | `1.75` (`1.53`) | z=2.311 | [Open Report](EUCL-DR1-L014516/REPORT.md) |
-| 15 | **EUCL-DR1-L019591** | `Pending Stage 4` | A | `76.6` | `0.90"` / `1.30"` (`1.44`) | `0.69` mag | `4.1` | `1.80` (`0.64`) | z=1.001 | [Open Report](EUCL-DR1-L019591/REPORT.md) |
+| 10 | **EUCL-DR1-L010842** | `Pending Stage 4` | B | `79.7` | `1.00"` / `1.40"` (`1.40`) | `1.11` mag | `4.3` | `0.75` (`0.70`) | z=— | [Open Report](EUCL-DR1-L010842/REPORT.md) |
+| 11 | **EUCL-DR1-L000737** | `Pending Stage 4` | A | `79.1` | `1.10"` / `1.50"` (`1.36`) | `0.61` mag | `5.8` | `0.75` (`0.60`) | z=— | [Open Report](EUCL-DR1-L000737/REPORT.md) |
+| 12 | **EUCL-DR1-L017235** | `Pending Stage 4` | A | `79.1` | `0.50"` / `1.00"` (`2.00`) | `0.97` mag | `4.7` | `0.55` (`1.00`) | z=1.538 | [Open Report](EUCL-DR1-L017235/REPORT.md) |
+| 13 | **EUCL-DR1-L019014** | `Pending Stage 4` | A | `79.1` | `0.60"` / `1.10"` (`1.83`) | `1.13` mag | `4.1` | `1.30` (`0.51`) | z=1.572 | [Open Report](EUCL-DR1-L019014/REPORT.md) |
+| 14 | **EUCL-DR1-L012033** | `Pending Stage 4` | A | `77.5` | `0.90"` / `1.60"` (`1.78`) | `0.49` mag | `7.9` | `2.15` (`1.60`) | z=0.077 | [Open Report](EUCL-DR1-L012033/REPORT.md) |
+| 15 | **EUCL-DR1-L014516** | `Pending Stage 4` | A | `76.6` | `0.90"` / `1.50"` (`1.67`) | `0.54` mag | `5.8` | `1.75` (`1.53`) | z=2.311 | [Open Report](EUCL-DR1-L014516/REPORT.md) |
