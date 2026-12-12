@@ -1,7 +1,7 @@
 # Euclid DR1 DSPL Hunter — Cumulative Digest
 
-**Progress:** `5,255 / 15,072` scanned (`34.9%`)  
-**Updated:** 2026-12-12 01:09 UTC
+**Progress:** `5,738 / 15,072` scanned (`38.1%`)  
+**Updated:** 2026-12-12 03:24 UTC
 
 ## Benchmark Calibration Monitor (Known DSPLs vs Novel Background)
 
@@ -10,7 +10,7 @@
 | `eclipse_tagged_dspl` | 8 / 8 | 24.80 | 76.41 |
 | `known_dr1_gold` | 7 / 7 | 28.32 | 80.50 |
 | `known_dr1_silver` | 60 / 61 | 27.48 | 92.45 |
-| `novel` | 5180 / 14996 | 9.01 | 91.64 |
+| `novel` | 5663 / 14996 | 9.25 | 91.64 |
 
 ## Top 30 Novel Undocumented Candidates
 
